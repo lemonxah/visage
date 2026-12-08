@@ -4,7 +4,10 @@ use strum::{EnumCount, IntoEnumIterator};
 
 use crate::{
     core::{
-        ext_tracking::unified::{CombinedExpression, UnifiedExpressions, NUM_SHAPES},
+        ext_tracking::{
+            eye_trim::{EyeTrim, MAX_DEG as EYE_TRIM_MAX},
+            unified::{CombinedExpression, UnifiedExpressions, NUM_SHAPES},
+        },
         live::{Snapshot, LIVE},
     },
     FtMode,
@@ -360,8 +363,18 @@ fn shape_row(
 }
 
 fn gaze_ui(ui: &mut Ui, snapshot: &Snapshot) {
+    let mut trim = LIVE
+        .controls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .eye_trim;
+    let before = trim;
+    let mut save = false;
     ui.horizontal(|ui| {
-        for (label, eye) in [("Left", snapshot.eyes[0]), ("Right", snapshot.eyes[1])] {
+        for (index, (label, eye)) in [("Left", snapshot.eyes[0]), ("Right", snapshot.eyes[1])]
+            .into_iter()
+            .enumerate()
+        {
             ui.vertical(|ui| {
                 ui.set_width(PAD);
                 ui.label(label);
@@ -388,9 +401,45 @@ fn gaze_ui(ui: &mut Ui, snapshot: &Snapshot) {
                         ui.label(RichText::new("no gaze").small().color(RED));
                     }
                 }
+                let value = if index == 0 {
+                    &mut trim.left_out
+                } else {
+                    &mut trim.right_out
+                };
+                ui.spacing_mut().slider_width = PAD - 56.0;
+                let response = ui
+                    .add(
+                        egui::Slider::new(value, -EYE_TRIM_MAX..=EYE_TRIM_MAX)
+                            .step_by(0.1)
+                            .fixed_decimals(1)
+                            .suffix("°"),
+                    )
+                    .on_hover_text(format!(
+                        "Turn the avatar's {} eye outward (+) or inward (−). Applies to legacy eye parameters and /tracking/eye. Saved to {}. Double-click to reset.",
+                        label.to_lowercase(),
+                        EyeTrim::path().display()
+                    ));
+                if response.double_clicked() {
+                    *value = 0.0;
+                }
+                save |= response.drag_stopped()
+                    || response.double_clicked()
+                    || (response.changed() && !response.dragged());
+                ui.label(RichText::new("turn out").small().weak());
             });
         }
     });
+    if trim != before {
+        LIVE.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .eye_trim = trim;
+    }
+    if save {
+        if let Err(e) = trim.save() {
+            log::warn!("Could not save eye trim: {e:#}");
+        }
+    }
 }
 
 fn ft_mode_name(mode: FtMode) -> &'static str {

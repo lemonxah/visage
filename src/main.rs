@@ -185,6 +185,44 @@ pub enum FtMode {
     Both,
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OscTarget {
+    #[default]
+    Auto,
+    Vrchat,
+    Somnium,
+}
+
+impl OscTarget {
+    pub fn default_send_port(self) -> u16 {
+        match self {
+            OscTarget::Auto | OscTarget::Vrchat => 9000,
+            OscTarget::Somnium => 7320,
+        }
+    }
+
+    pub fn default_listen_port(self) -> u16 {
+        match self {
+            OscTarget::Auto | OscTarget::Vrchat => 9002,
+            OscTarget::Somnium => 7321,
+        }
+    }
+
+    pub fn from_oscquery_service(name: &str) -> Option<OscTarget> {
+        if name.starts_with("VRChat-Client-") {
+            Some(OscTarget::Vrchat)
+        } else if name.starts_with("SomniumSpace-Client") {
+            Some(OscTarget::Somnium)
+        } else {
+            None
+        }
+    }
+
+    pub fn accepts(self, found: OscTarget) -> bool {
+        self == OscTarget::Auto || self == found
+    }
+}
+
 #[derive(Default, Clone, clap::Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct Args {
@@ -196,13 +234,25 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     expose: bool,
 
-    /// OSC port for VRC
-    #[arg(long, default_value = "9000")]
-    vrc_port: u16,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = OscTarget::Auto,
+        help = "Application that receives face tracking over OSC; auto follows whichever app OSCQuery finds"
+    )]
+    target: OscTarget,
 
-    /// OSC listen port
-    #[arg(long, default_value = "9002")]
-    osc_port: u16,
+    #[arg(
+        long,
+        help = "OSC port to send to [default: 9000 for vrchat, 7320 for somnium, follows the app for auto]"
+    )]
+    vrc_port: Option<u16>,
+
+    #[arg(
+        long,
+        help = "OSC listen port [default: 9002 for vrchat and auto, 7321 for somnium]"
+    )]
+    osc_port: Option<u16>,
 
     /// The OSC-JSON avatar file to use. See ~/.config/visage/avatar.json
     #[arg(long)]

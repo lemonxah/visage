@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::Args;
+use crate::{Args, OscTarget};
 
 use self::bundle::AvatarBundle;
 
@@ -60,6 +60,7 @@ pub struct AvatarOsc {
     ip: IpAddr,
     osc_port: u16,
     upstream: UdpSocket,
+    fixed_send_port: Option<u16>,
     ext_autopilot: ext_autopilot::ExtAutoPilot,
     ext_oscjson: ext_oscjson::ExtOscJson,
     ext_storage: ext_storage::ExtStorage,
@@ -88,23 +89,36 @@ impl AvatarOsc {
             Ipv4Addr::LOCALHOST
         });
 
-        let listen_addr = SocketAddr::new(ip, args.osc_port);
+        let osc_port = args.osc_port.unwrap_or(args.target.default_listen_port());
+        let send_port = args.vrc_port.unwrap_or(args.target.default_send_port());
+        let listen_addr = SocketAddr::new(ip, osc_port);
         let listener = UdpSocket::bind(listen_addr).unwrap_or_else(|e| {
             panic!("cannot listen for OSC on {listen_addr}: {e} (is another Visage, oscavmgr or VRCFaceTracking running?)")
         });
 
         let upstream = UdpSocket::bind("0.0.0.0:0").expect("bind upstream socket");
         upstream
-            .connect(SocketAddr::new(ip, args.vrc_port))
+            .connect(SocketAddr::new(ip, send_port))
             .expect("upstream connect");
+        info!(
+            "Sending OSC to {} for {:?}",
+            SocketAddr::new(ip, send_port),
+            args.target
+        );
+
+        if args.target == OscTarget::Auto
+            && osc_port != OscTarget::Somnium.default_listen_port()
+        {
+            spawn_listen_forwarder(ip, OscTarget::Somnium.default_listen_port(), listen_addr);
+        }
 
         let ext_autopilot = ext_autopilot::ExtAutoPilot::new();
         let ext_storage = ext_storage::ExtStorage::new();
         let ext_gogo = ext_gogo::ExtGogo::new();
         let vrc_tracking = !provider_tracks_poses(&args.face);
-        let ext_tracking = ext_tracking::ExtTracking::new(args.face, args.ft_mode);
-        let ext_oscjson = ext_oscjson::ExtOscJson::new();
-        let oscquery = match oscquery::OscQueryAdvert::new(args.osc_port) {
+        let ext_tracking = ext_tracking::ExtTracking::new(args.face, args.ft_mode, args.target);
+        let ext_oscjson = ext_oscjson::ExtOscJson::new(args.target);
+        let oscquery = match oscquery::OscQueryAdvert::new(osc_port) {
             Ok(advert) => Some(advert),
             Err(e) => {
                 log::warn!("Failed to start OSCQuery: {e:#}");
@@ -114,8 +128,9 @@ impl AvatarOsc {
 
         AvatarOsc {
             ip,
-            osc_port: args.osc_port,
+            osc_port,
             upstream,
+            fixed_send_port: args.vrc_port,
             ext_autopilot,
             ext_oscjson,
             ext_storage,
@@ -270,6 +285,18 @@ impl AvatarOsc {
         }
     }
 
+    fn switch_target(&mut self, found: OscTarget) {
+        self.ext_tracking.set_target(found);
+        if self.fixed_send_port.is_some() {
+            return;
+        }
+        let addr = SocketAddr::new(self.ip, found.default_send_port());
+        match self.upstream.connect(addr) {
+            Ok(()) => info!("Sending OSC to {} for {:?}", addr, found),
+            Err(e) => log::warn!("Could not switch OSC output to {}: {}", addr, e),
+        }
+    }
+
     fn avatar(&mut self, avatar: AvatarIdentifier) {
         info!("Avatar changed: {:?}", avatar);
         self.ext_oscjson.request(avatar);
@@ -342,7 +369,11 @@ impl AvatarOsc {
             },
         );
 
-        if self.ext_oscjson.step() {
+        let notify_avatar = self.ext_oscjson.step();
+        if let Some(found) = self.ext_oscjson.take_switch() {
+            self.switch_target(found);
+        }
+        if notify_avatar {
             self.avatar(AvatarIdentifier::Default);
         } else if let Some(path) = self.avatar_file.take() {
             self.avatar(AvatarIdentifier::Path(path));
@@ -376,6 +407,34 @@ impl AvatarOsc {
         }
 
         state.status.display();
+    }
+}
+
+fn spawn_listen_forwarder(ip: IpAddr, port: u16, listen_addr: SocketAddr) {
+    let socket = match UdpSocket::bind(SocketAddr::new(ip, port)) {
+        Ok(socket) => socket,
+        Err(e) => {
+            log::warn!("Not listening on {} for Somnium Space: {}", port, e);
+            return;
+        }
+    };
+    let destination = if listen_addr.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port())
+    } else {
+        listen_addr
+    };
+    let spawned = thread::Builder::new()
+        .name("osc-forward".into())
+        .spawn(move || {
+            let mut buf = [0u8; rosc::decoder::MTU];
+            loop {
+                if let Ok((size, _)) = socket.recv_from(&mut buf) {
+                    let _ = socket.send_to(&buf[..size], destination);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("Could not start OSC forwarder on {}: {}", port, e);
     }
 }
 

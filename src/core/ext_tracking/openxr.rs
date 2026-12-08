@@ -578,6 +578,10 @@ impl XrState {
             }
         }
 
+        if gaze_fresh {
+            data.gaze_to_shapes();
+        }
+
         if face_active {
             state.status.add_item(STA_FACE.clone());
         } else if self.face_tracker_fb.is_some()

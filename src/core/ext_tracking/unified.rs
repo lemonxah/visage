@@ -2,6 +2,7 @@ use glam::{Quat, Vec3};
 use rosc::{OscBundle, OscType};
 use strum::{EnumCount, EnumIter, EnumString, IntoStaticStr};
 
+use super::eye_trim::EyeTrim;
 use crate::core::{bundle::AvatarBundle, ext_oscjson::MysteryParam, AppState};
 
 #[derive(Debug, Default, Clone)]
@@ -56,6 +57,8 @@ pub struct UnifiedTrackingData {
     old_shapes: Option<[UnifiedExpressionShape; NUM_SHAPES]>,
     expression_tracking: bool,
     lip_tracking: bool,
+    eye_trim: EyeTrim,
+    eye_trim_split: bool,
 }
 
 impl Default for UnifiedTrackingData {
@@ -66,6 +69,8 @@ impl Default for UnifiedTrackingData {
             old_shapes: None,
             expression_tracking: false,
             lip_tracking: false,
+            eye_trim: EyeTrim::default(),
+            eye_trim_split: false,
         }
     }
 }
@@ -460,6 +465,52 @@ impl UnifiedTrackingData {
 
     /// Packs the shapes into VRChat's native `/tracking/face/v1` payload:
     /// one byte per tracking key, decoded by VRC as `byte / 255.0`.
+    pub fn gaze_to_shapes(&mut self) {
+        let Some(left) = self.eyes[0] else {
+            return;
+        };
+        let right = self.eyes[1].unwrap_or(left);
+        let n = |rad: f32| (rad.to_degrees() / EYE_LOOK_MAX_DEG).clamp(-1.0, 1.0);
+        self.setu(UnifiedExpressions::EyeLeftX, n(-left.y));
+        self.setu(UnifiedExpressions::EyeRightX, n(-right.y));
+        self.setu(UnifiedExpressions::EyeY, n((left.x + right.x) * 0.5));
+    }
+
+    pub fn add_eye_trim(&mut self, trim: EyeTrim) {
+        self.eye_trim_split = !trim.is_zero() && self.eyes[0].is_some() && self.eyes[1].is_none();
+        self.shift_eyes(trim, 1.0);
+        self.eye_trim = trim;
+    }
+
+    pub fn remove_eye_trim(&mut self) {
+        let trim = std::mem::take(&mut self.eye_trim);
+        self.shift_eyes(trim, -1.0);
+        if std::mem::take(&mut self.eye_trim_split) {
+            self.eyes[1] = None;
+        }
+    }
+
+    fn shift_eyes(&mut self, trim: EyeTrim, sign: f32) {
+        if trim.is_zero() {
+            return;
+        }
+        let (left_out, right_out) = (sign * trim.left_out, sign * trim.right_out);
+        if let Some(mut left) = self.eyes[0] {
+            let mut right = self.eyes[1].unwrap_or(left);
+            left.y += left_out.to_radians();
+            right.y -= right_out.to_radians();
+            self.eyes = [Some(left), Some(right)];
+        }
+        self.setu(
+            UnifiedExpressions::EyeLeftX,
+            self.getu(UnifiedExpressions::EyeLeftX) - left_out / EYE_LOOK_MAX_DEG,
+        );
+        self.setu(
+            UnifiedExpressions::EyeRightX,
+            self.getu(UnifiedExpressions::EyeRightX) + right_out / EYE_LOOK_MAX_DEG,
+        );
+    }
+
     pub fn native_face_payload(&self) -> Vec<u8> {
         use UnifiedExpressions::*;
 
@@ -894,6 +945,68 @@ mod tests {
         let p = data.native_face_payload();
         // looking right 30° and down 15°, on both eyes
         assert_eq!(&p[0..8], &[255, 0, 0, 128, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn gaze_to_shapes_follows_tracked_eyes() {
+        let mut data = UnifiedTrackingData::default();
+        data.setu(UnifiedExpressions::EyeLeftX, 0.4);
+        data.setu(UnifiedExpressions::EyeRightX, 0.4);
+        data.eyes = [
+            Some(Vec3::new(15f32.to_radians(), -6f32.to_radians(), 0.)),
+            Some(Vec3::new(15f32.to_radians(), 6f32.to_radians(), 0.)),
+        ];
+        data.gaze_to_shapes();
+        assert!((data.getu(UnifiedExpressions::EyeLeftX) - 0.2).abs() < 1e-5);
+        assert!((data.getu(UnifiedExpressions::EyeRightX) + 0.2).abs() < 1e-5);
+        assert!((data.getu(UnifiedExpressions::EyeY) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gaze_to_shapes_without_gaze_keeps_shapes() {
+        let mut data = UnifiedTrackingData::default();
+        data.setu(UnifiedExpressions::EyeLeftX, 0.4);
+        data.gaze_to_shapes();
+        assert_eq!(data.getu(UnifiedExpressions::EyeLeftX), 0.4);
+    }
+
+    #[test]
+    fn eye_trim_turns_each_eye_outward() {
+        let mut data = UnifiedTrackingData::default();
+        data.eyes = [Some(Vec3::ZERO), None];
+        data.add_eye_trim(EyeTrim {
+            left_out: 3.0,
+            right_out: -1.5,
+        });
+        let [left, right] = data.eyes.map(Option::unwrap);
+        assert!((left.y.to_degrees() - 3.0).abs() < 1e-4);
+        assert!((right.y.to_degrees() - 1.5).abs() < 1e-4);
+        assert!((data.getu(UnifiedExpressions::EyeLeftX) + 0.1).abs() < 1e-5);
+        assert!((data.getu(UnifiedExpressions::EyeRightX) + 0.05).abs() < 1e-5);
+    }
+
+    #[test]
+    fn eye_trim_does_not_accumulate_on_stale_frames() {
+        let mut data = UnifiedTrackingData::default();
+        let gaze = Vec3::new(0.1, -0.2, 0.0);
+        data.eyes = [Some(gaze), None];
+        data.setu(UnifiedExpressions::EyeLeftX, 0.25);
+        let trim = EyeTrim {
+            left_out: 4.0,
+            right_out: 2.0,
+        };
+        data.add_eye_trim(trim);
+        let first = (data.eyes, data.getu(UnifiedExpressions::EyeLeftX));
+        for _ in 0..10 {
+            data.remove_eye_trim();
+            data.add_eye_trim(trim);
+        }
+        assert_eq!(data.eyes[0], first.0[0]);
+        assert!((data.getu(UnifiedExpressions::EyeLeftX) - first.1).abs() < 1e-5);
+        data.remove_eye_trim();
+        assert!((data.eyes[0].unwrap() - gaze).length() < 1e-6);
+        assert_eq!(data.eyes[1], None);
+        assert!((data.getu(UnifiedExpressions::EyeLeftX) - 0.25).abs() < 1e-5);
     }
 
     fn sends_eyes_closed(param: Option<usize>, native: bool) -> bool {

@@ -11,7 +11,7 @@ use once_cell::sync::Lazy;
 
 use crate::FtMode;
 
-use super::ext_tracking::unified::NUM_SHAPES;
+use super::ext_tracking::{eye_trim::EyeTrim, unified::NUM_SHAPES};
 
 const LOG_LINES: usize = 1000;
 const LOG_LINE_CHARS: usize = 600;
@@ -44,6 +44,7 @@ impl Default for Snapshot {
 pub struct Controls {
     pub ft_mode: Option<FtMode>,
     pub overrides: [Option<f32>; NUM_SHAPES],
+    pub eye_trim: EyeTrim,
 }
 
 impl Default for Controls {
@@ -51,6 +52,7 @@ impl Default for Controls {
         Self {
             ft_mode: None,
             overrides: [None; NUM_SHAPES],
+            eye_trim: EyeTrim::default(),
         }
     }
 }

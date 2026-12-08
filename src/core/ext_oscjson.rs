@@ -12,6 +12,7 @@ use std::{
 };
 
 use super::{bundle::AvatarBundle, folders::config_file};
+use crate::OscTarget;
 
 const OSCJSON_SERVICE: &str = "_oscjson._tcp.local.";
 
@@ -22,10 +23,13 @@ pub struct ExtOscJson {
     next_run: Instant,
     client: reqwest::blocking::Client,
     pending: Option<mpsc::Receiver<Option<OscJsonNode>>>,
+    target: OscTarget,
+    active: Option<OscTarget>,
+    switched: Option<OscTarget>,
 }
 
 impl ExtOscJson {
-    pub fn new() -> Self {
+    pub fn new(target: OscTarget) -> Self {
         let (mdns, mdns_recv) = match ServiceDaemon::new()
             .and_then(|mdns| mdns.browse(OSCJSON_SERVICE).map(|recv| (mdns, recv)))
         {
@@ -51,7 +55,17 @@ impl ExtOscJson {
             next_run: Instant::now(),
             client,
             pending: None,
+            target,
+            active: match target {
+                OscTarget::Auto => None,
+                concrete => Some(concrete),
+            },
+            switched: None,
         }
+    }
+
+    pub fn take_switch(&mut self) -> Option<OscTarget> {
+        self.switched.take()
     }
 
     pub fn step(&mut self) -> bool {
@@ -68,7 +82,10 @@ impl ExtOscJson {
             let ServiceEvent::ServiceResolved(info) = event else {
                 continue;
             };
-            if !info.get_fullname().starts_with("VRChat-Client-") {
+            let Some(found) = OscTarget::from_oscquery_service(info.get_fullname()) else {
+                continue;
+            };
+            if !self.target.accepts(found) {
                 continue;
             }
             let addresses = info.get_addresses_v4();
@@ -86,11 +103,25 @@ impl ExtOscJson {
                 info.get_port()
             );
 
-            if self.oscjson_addr.is_none() {
+            let path = match found {
+                OscTarget::Somnium => "",
+                _ => "avatar",
+            };
+            let oscjson_addr: Arc<str> =
+                format!("http://{}:{}/{}", addr, info.get_port(), path).into();
+
+            let changed = self.oscjson_addr.as_deref() != Some(&*oscjson_addr);
+            let target_changed = self.active != Some(found);
+            if self.oscjson_addr.is_none() || target_changed || (found == OscTarget::Somnium && changed) {
                 notify_avatar = true;
             }
+            if target_changed {
+                info!("OSC target is now {:?}", found);
+                self.active = Some(found);
+                self.switched = Some(found);
+            }
 
-            self.oscjson_addr = Some(format!("http://{}:{}/avatar", addr, info.get_port()).into());
+            self.oscjson_addr = Some(oscjson_addr);
         }
 
         notify_avatar
@@ -169,8 +200,15 @@ fn load_avatar(
         warn!("Could not write avatar json file: {:?}", e);
     }
 
-    match serde_json::from_str(&json) {
-        Ok(root_node) => Some(root_node),
+    match serde_json::from_str::<OscJsonNode>(&json) {
+        Ok(root_node) if &*root_node.full_path == "/" => {
+            let avatar = root_node.contents.and_then(|mut c| c.remove("avatar"));
+            if avatar.is_none() {
+                warn!("OSCQuery root has no /avatar node.");
+            }
+            avatar
+        }
+        Ok(avatar_node) => Some(avatar_node),
         Err(e) => {
             warn!("Failed to deserialize avatar json: {}\n", e);
             debug!("{}", json);

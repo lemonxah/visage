@@ -6,7 +6,7 @@ use regex::Regex;
 use rosc::{OscBundle, OscType};
 use sranipal::SRanipalExpression;
 
-use crate::{FaceSetup, FtMode};
+use crate::{FaceSetup, FtMode, OscTarget};
 
 #[cfg(feature = "alvr")]
 use self::alvr::AlvrReceiver;
@@ -21,9 +21,11 @@ use self::openxr::OpenXrReceiver;
 
 pub use self::phone::PhoneArgs;
 
+use self::eye_trim::EyeTrim;
 use self::unified::{CombinedExpression, UnifiedExpressions, UnifiedTrackingData, NUM_SHAPES};
 
 use super::{
+    bundle::AvatarBundle,
     ext_oscjson::{MysteryParam, OscJsonNode},
     live::LIVE,
     AppState,
@@ -41,6 +43,7 @@ mod arkit;
 mod babble;
 #[cfg(feature = "cameras")]
 pub mod camera;
+pub mod eye_trim;
 mod face2_fb;
 #[cfg(any(feature = "openxr", feature = "alvr"))]
 mod htc;
@@ -89,10 +92,12 @@ pub struct ExtTracking {
     params: [Option<MysteryParam>; NUM_SHAPES],
     receiver: Box<dyn FaceReceiver>,
     ft_mode: FtMode,
+    eye_trim: EyeTrim,
+    target: OscTarget,
 }
 
 impl ExtTracking {
-    pub fn new(setup: FaceSetup, ft_mode: FtMode) -> Self {
+    pub fn new(setup: FaceSetup, ft_mode: FtMode, target: OscTarget) -> Self {
         let default_combined = vec![
             CombinedExpression::BrowExpressionLeft,
             CombinedExpression::BrowExpressionRight,
@@ -174,14 +179,29 @@ impl ExtTracking {
         #[cfg(feature = "cameras")]
         let receiver = camera::wrap(receiver, camera_args);
 
+        let eye_trim = EyeTrim::load();
+        LIVE.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .eye_trim = eye_trim;
+
         let mut me = Self {
             data: UnifiedTrackingData::default(),
             params,
             receiver,
             ft_mode,
+            eye_trim,
+            target,
         };
 
         log::info!("Face tracking mode: {:?}", ft_mode);
+        if !eye_trim.is_zero() {
+            log::info!(
+                "Eye trim: left {:+.1}° out, right {:+.1}° out",
+                eye_trim.left_out,
+                eye_trim.right_out
+            );
+        }
         log::info!("--- Default params ---");
         me.print_params();
 
@@ -205,6 +225,7 @@ impl ExtTracking {
                     self.ft_mode = mode;
                 }
             }
+            self.eye_trim = controls.eye_trim;
             controls.overrides
         });
 
@@ -213,7 +234,9 @@ impl ExtTracking {
         } else if motion ^ face_override {
             log::debug!("Freeze");
         } else {
+            self.data.remove_eye_trim();
             self.receiver.receive(&mut self.data, state);
+            self.data.add_eye_trim(self.eye_trim);
             if let Some(overrides) = overrides.as_ref() {
                 for (shape, value) in self.data.shapes[..UnifiedExpressions::COUNT]
                     .iter_mut()
@@ -257,17 +280,38 @@ impl ExtTracking {
 
         self.data
             .apply_to_bundle(&mut self.params, bundle, native, legacy);
+
+        if legacy && self.target == OscTarget::Somnium && self.data.eyes[0].is_some() {
+            let eye_y = OscType::Float(self.data.getu(UnifiedExpressions::EyeY));
+            bundle.send_parameter("FT/v2/EyeLeftY", eye_y.clone());
+            bundle.send_parameter("FT/v2/EyeRightY", eye_y);
+        }
+    }
+
+    pub fn set_target(&mut self, target: OscTarget) {
+        self.target = target;
     }
 
     pub fn osc_json(&mut self, avatar_node: &OscJsonNode) {
         self.params.iter_mut().for_each(|p| *p = None);
 
-        let Some(parameters) = avatar_node.get("parameters") else {
-            log::warn!("oscjson: Could not read /avatar/parameters");
-            return;
-        };
+        match avatar_node.get("parameters") {
+            Some(parameters) => {
+                self.process_node_recursive("parameters", parameters);
+            }
+            None => log::warn!("oscjson: Could not read /avatar/parameters"),
+        }
 
-        self.process_node_recursive("parameters", parameters);
+        if self.target == OscTarget::Somnium && self.params.iter().all(Option::is_none) {
+            log::info!("Avatar lists no face tracking parameters, sending the full FT/v2 set");
+            for e in UnifiedExpressions::iter() {
+                self.params[e as usize] = Some(ft_v2_param(e.into()));
+            }
+            for e in CombinedExpression::iter() {
+                self.params[e as usize] = Some(ft_v2_param(e.into()));
+            }
+        }
+
         self.print_params();
     }
 
@@ -384,5 +428,17 @@ impl ExtTracking {
             }
             log::info!("{}: {}", v.name, elems.join(" + "))
         }
+    }
+}
+
+fn ft_v2_param(name: &str) -> MysteryParam {
+    MysteryParam {
+        name: name.into(),
+        main_address: Some(format!("FT/v2/{}", name).into()),
+        addresses: array::from_fn(|_| None),
+        neg_address: None,
+        num_bits: 0,
+        last_value: 0.,
+        last_bits: [false; 8],
     }
 }
