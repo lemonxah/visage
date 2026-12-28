@@ -46,7 +46,9 @@ pub struct TongueView {
     textures: Option<[TextureHandle; 2]>,
     generation: u64,
     show_camera: bool,
-    saved: Option<Tuning>,
+    opened: Option<Tuning>,
+    on_disk: bool,
+    unsaved: bool,
     message: Option<Message>,
     manual: [f32; SHAPE_COUNT],
     names: [&'static str; SHAPE_COUNT],
@@ -72,7 +74,9 @@ impl TongueView {
             textures: None,
             generation: 0,
             show_camera: true,
-            saved: Tuning::load_saved().ok().flatten(),
+            opened: Tuning::load_saved().ok().flatten(),
+            on_disk: Tuning::path().is_file(),
+            unsaved: false,
             message: None,
             manual: [0.0; SHAPE_COUNT],
             names: expressions.map(|e| e.into()),
@@ -222,13 +226,35 @@ impl TongueView {
         }
 
         if tuning != tuning_before {
-            *SHARED.tuning.lock().unwrap_or_else(|e| e.into_inner()) = tuning;
+            self.unsaved = true;
+            *SHARED.tuning.lock().unwrap_or_else(|e| e.into_inner()) = tuning.clone();
+        }
+        if self.unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.save(&tuning, now);
         }
         if overrides != overrides_before {
             LIVE.controls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .overrides = overrides;
+        }
+    }
+
+    fn save(&mut self, tuning: &Tuning, now: f64) {
+        self.unsaved = false;
+        match tuning.save() {
+            Ok(_) => {
+                self.on_disk = true;
+                self.message = None;
+            }
+            Err(e) => {
+                log::warn!("Could not save tongue tuning: {e:#}");
+                self.message = Some(Message {
+                    text: format!("Save failed: {e:#}"),
+                    error: true,
+                    at: now,
+                });
+            }
         }
     }
 
@@ -514,48 +540,17 @@ impl TongueView {
 
     fn persistence_ui(&mut self, ui: &mut Ui, tuning: &mut Tuning, now: f64) {
         ui.horizontal(|ui| {
-            let dirty = self.saved.as_ref() != Some(tuning);
-            if ui
-                .add(icon_button(
-                    ui,
-                    &glyphs().save,
-                    if dirty {
-                        "Save tuning •"
-                    } else {
-                        "Save tuning"
-                    },
-                ))
-                .on_hover_text(format!(
-                    "Write to {}. Loaded automatically on the next start.",
-                    Tuning::path().display()
-                ))
-                .clicked()
-            {
-                self.message = Some(match tuning.save() {
-                    Ok(path) => {
-                        self.saved = Some(tuning.clone());
-                        Message {
-                            text: format!("Saved to {}", path.display()),
-                            error: false,
-                            at: now,
-                        }
-                    }
-                    Err(e) => Message {
-                        text: format!("Save failed: {e:#}"),
-                        error: true,
-                        at: now,
-                    },
-                });
-            }
+            let opened = self.opened.as_ref().filter(|opened| *opened != tuning);
             if ui
                 .add_enabled(
-                    self.saved.is_some() && dirty,
-                    icon_button(ui, &glyphs().revert, "Revert to saved"),
+                    opened.is_some(),
+                    icon_button(ui, &glyphs().revert, "Revert"),
                 )
+                .on_hover_text("Go back to the saved values that were loaded when Visage started")
                 .clicked()
             {
-                if let Some(saved) = self.saved.as_ref() {
-                    *tuning = saved.clone();
+                if let Some(opened) = opened {
+                    *tuning = opened.clone();
                 }
             }
             if ui
@@ -576,15 +571,20 @@ impl TongueView {
             {
                 *tuning = Tuning::default();
             }
-            if self.saved.is_some()
-                && ui
-                    .add(icon_button(ui, &glyphs().trash, "Delete saved"))
-                    .on_hover_text("Remove the saved file so start.sh options apply again")
-                    .clicked()
+            if ui
+                .add_enabled(
+                    self.on_disk,
+                    icon_button(ui, &glyphs().trash, "Delete saved"),
+                )
+                .on_hover_text(
+                    "Remove the saved file so start.sh options apply on the next start. Changing a value saves it again.",
+                )
+                .clicked()
             {
+                self.unsaved = false;
                 self.message = Some(match std::fs::remove_file(Tuning::path()) {
                     Ok(()) => {
-                        self.saved = None;
+                        self.on_disk = false;
                         Message {
                             text: "Saved tuning removed".into(),
                             error: false,
@@ -598,15 +598,21 @@ impl TongueView {
                     },
                 });
             }
-            if let Some(message) = self.message.as_ref() {
-                if now - message.at < 6.0 {
-                    ui.label(RichText::new(&message.text).color(if message.error {
-                        RED
-                    } else {
-                        GREEN
-                    }));
+            let message = self
+                .message
+                .as_ref()
+                .filter(|message| message.error || now - message.at < 6.0);
+            let text = match message {
+                Some(message) => {
+                    RichText::new(&message.text).color(if message.error { RED } else { GREEN })
                 }
-            }
+                None => RichText::new(format!(
+                    "Changes are saved automatically to {}",
+                    Tuning::path().display()
+                ))
+                .weak(),
+            };
+            ui.add(egui::Label::new(text.small()).truncate());
         });
     }
 }

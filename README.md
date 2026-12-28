@@ -171,7 +171,9 @@ with a warning. Closing the window stops Visage.
 - **Face**: switch `--ft-mode` live, see what VRChat reports for the avatar,
   per-eye gaze, and every unified and combined blendshape grouped by face
   region. Pin any unified shape and drag its bar to hold it at a fixed value
-  while testing avatar blendshapes.
+  while testing avatar blendshapes. **Eyelids > Calibrate** times three prompts
+  (both eyes open, left eye closed, right eye closed) so a wink reaches fully
+  closed on each eye; it is saved to `~/.config/visage/eyelids.json`.
 - **Mouth**: live camera, headset and fused tongue scores with a 12-second
   history plot and the activation threshold, the two mouth-camera images, and
   the stream/model status. Every tongue option from the command line can be
@@ -179,9 +181,11 @@ with a warning. Closing the window stops Visage.
   through), visibility mode, threshold, camera weight, release hysteresis and
   smoothing. Each of the 12 tongue shapes has a gain slider, and **Manual
   override** drives all of them from sliders and a drag pad to test an avatar
-  without the camera. **Save tuning** writes `~/.config/visage/tongue.json`,
-  which is loaded on every later start and takes precedence over the `TONGUE_*`
-  options; use **Delete saved** to go back to them.
+  without the camera; manual values are not saved. Every other change on this
+  tab is saved to `~/.config/visage/tongue.json`, which is loaded on every later
+  start and takes precedence over the `TONGUE_*` options. **Revert** restores
+  the saved values that were loaded at startup, and **Delete saved** removes the
+  file so the `TONGUE_*` options apply on the next start.
   When the camera stream is down, **Start headset cameras** runs
   `headset-stream.sh start` from inside the app (relay push, streamer
   injection, adb forward). Visage checks over adb every few seconds that the

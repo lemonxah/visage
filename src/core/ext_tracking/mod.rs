@@ -1,4 +1,4 @@
-use std::{array, str::FromStr, sync::Arc};
+use std::{array, str::FromStr, sync::Arc, time::Instant};
 
 use colored::{Color, Colorize};
 use once_cell::sync::Lazy;
@@ -21,6 +21,7 @@ use self::openxr::OpenXrReceiver;
 
 pub use self::phone::PhoneArgs;
 
+use self::eye_lids::{LidCalibration, LidCalibrator, LidCommand, LidStatus};
 use self::eye_trim::EyeTrim;
 use self::unified::{CombinedExpression, UnifiedExpressions, UnifiedTrackingData, NUM_SHAPES};
 
@@ -43,6 +44,7 @@ mod arkit;
 mod babble;
 #[cfg(feature = "cameras")]
 pub mod camera;
+pub mod eye_lids;
 pub mod eye_trim;
 mod face2_fb;
 #[cfg(any(feature = "openxr", feature = "alvr"))]
@@ -93,6 +95,9 @@ pub struct ExtTracking {
     receiver: Box<dyn FaceReceiver>,
     ft_mode: FtMode,
     eye_trim: EyeTrim,
+    lids: LidCalibration,
+    lid_calibrator: Option<LidCalibrator>,
+    lid_status: LidStatus,
     target: OscTarget,
 }
 
@@ -180,10 +185,12 @@ impl ExtTracking {
         let receiver = camera::wrap(receiver, camera_args);
 
         let eye_trim = EyeTrim::load();
-        LIVE.controls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .eye_trim = eye_trim;
+        let lids = LidCalibration::load();
+        {
+            let mut controls = LIVE.controls.lock().unwrap_or_else(|e| e.into_inner());
+            controls.eye_trim = eye_trim;
+            controls.lids = lids;
+        }
 
         let mut me = Self {
             data: UnifiedTrackingData::default(),
@@ -191,6 +198,9 @@ impl ExtTracking {
             receiver,
             ft_mode,
             eye_trim,
+            lids,
+            lid_calibrator: None,
+            lid_status: LidStatus::default(),
             target,
         };
 
@@ -200,6 +210,15 @@ impl ExtTracking {
                 "Eye trim: left {:+.1}° out, right {:+.1}° out",
                 eye_trim.left_out,
                 eye_trim.right_out
+            );
+        }
+        if !lids.is_default() {
+            log::info!(
+                "Eyelid calibration: left {:.2}..{:.2}, right {:.2}..{:.2}",
+                lids.left.open,
+                lids.left.closed,
+                lids.right.open,
+                lids.right.closed
             );
         }
         log::info!("--- Default params ---");
@@ -226,8 +245,19 @@ impl ExtTracking {
                 }
             }
             self.eye_trim = controls.eye_trim;
+            self.lids = controls.lids;
+            match controls.lid_command.take() {
+                Some(LidCommand::Start) => {
+                    self.lid_calibrator = Some(LidCalibrator::new(Instant::now()));
+                    self.lid_status.result = None;
+                }
+                Some(LidCommand::Cancel) => self.lid_calibrator = None,
+                None => {}
+            }
             controls.overrides
         });
+
+        let mut lid_raw = None;
 
         if afk {
             log::debug!("AFK");
@@ -235,8 +265,10 @@ impl ExtTracking {
             log::debug!("Freeze");
         } else {
             self.data.remove_eye_trim();
+            self.data.remove_lids();
             self.receiver.receive(&mut self.data, state);
             self.data.add_eye_trim(self.eye_trim);
+            lid_raw = Some(self.data.add_lids(self.lids));
             if let Some(overrides) = overrides.as_ref() {
                 for (shape, value) in self.data.shapes[..UnifiedExpressions::COUNT]
                     .iter_mut()
@@ -249,6 +281,8 @@ impl ExtTracking {
             }
             self.data.calc_combined(state);
         }
+
+        self.step_lids(lid_raw, Instant::now());
 
         if matches!(state.params.get("FacePause"), Some(OscType::Bool(true))) {
             log::debug!("FacePause");
@@ -270,6 +304,7 @@ impl ExtTracking {
             snapshot.sending_native = native;
             snapshot.sending_legacy = legacy;
             snapshot.avatar_native_ft = state.avatar_native_ft;
+            snapshot.lids = self.lid_status.clone();
         }
 
         state.status.add_item(match (native, legacy) {
@@ -286,6 +321,35 @@ impl ExtTracking {
             bundle.send_parameter("FT/v2/EyeLeftY", eye_y.clone());
             bundle.send_parameter("FT/v2/EyeRightY", eye_y);
         }
+    }
+
+    fn step_lids(&mut self, raw: Option<[f32; 2]>, now: Instant) {
+        if let Some(raw) = raw {
+            self.lid_status.raw = raw;
+        }
+        let finished = self
+            .lid_calibrator
+            .as_mut()
+            .and_then(|calibrator| calibrator.observe(raw, now));
+        if let Some(result) = finished {
+            self.lid_calibrator = None;
+            let result = result.and_then(|lids| {
+                self.lids = lids;
+                LIVE.controls.lock().unwrap_or_else(|e| e.into_inner()).lids = lids;
+                lids.save()
+                    .map(|path| format!("Calibrated and saved to {}", path.display()))
+                    .map_err(|e| format!("Calibrated, but could not save: {e:#}"))
+            });
+            match &result {
+                Ok(text) => log::info!("Eyelids: {text}"),
+                Err(text) => log::warn!("Eyelids: {text}"),
+            }
+            self.lid_status.result = Some(result);
+        }
+        self.lid_status.step = self
+            .lid_calibrator
+            .as_ref()
+            .map(|calibrator| calibrator.progress(now));
     }
 
     pub fn set_target(&mut self, target: OscTarget) {

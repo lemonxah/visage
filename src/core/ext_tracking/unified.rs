@@ -2,7 +2,7 @@ use glam::{Quat, Vec3};
 use rosc::{OscBundle, OscType};
 use strum::{EnumCount, EnumIter, EnumString, IntoStaticStr};
 
-use super::eye_trim::EyeTrim;
+use super::{eye_lids::LidCalibration, eye_trim::EyeTrim};
 use crate::core::{bundle::AvatarBundle, ext_oscjson::MysteryParam, AppState};
 
 #[derive(Debug, Default, Clone)]
@@ -59,6 +59,8 @@ pub struct UnifiedTrackingData {
     lip_tracking: bool,
     eye_trim: EyeTrim,
     eye_trim_split: bool,
+    lids: LidCalibration,
+    lid_raw: Option<[f32; 2]>,
 }
 
 impl Default for UnifiedTrackingData {
@@ -71,6 +73,8 @@ impl Default for UnifiedTrackingData {
             lip_tracking: false,
             eye_trim: EyeTrim::default(),
             eye_trim_split: false,
+            lids: LidCalibration::default(),
+            lid_raw: None,
         }
     }
 }
@@ -97,16 +101,18 @@ impl UnifiedTrackingData {
     }
 
     pub fn calc_combined(&mut self, state: &mut AppState) {
-        let left_eye_openness =
-            (1. - self.getu(UnifiedExpressions::EyeClosedLeft) * 1.5).clamp(0., 1.);
+        let left_eye_openness = (1.
+            - self.getu(UnifiedExpressions::EyeClosedLeft) * self.lids.left.eyelid_gain())
+        .clamp(0., 1.);
         self.setc(
             CombinedExpression::EyeLidLeft,
             left_eye_openness * 0.75
                 + self.getu(UnifiedExpressions::EyeWideLeft) * left_eye_openness * 0.25,
         );
 
-        let right_eye_openness =
-            (1. - self.getu(UnifiedExpressions::EyeClosedRight) * 1.5).clamp(0., 1.);
+        let right_eye_openness = (1.
+            - self.getu(UnifiedExpressions::EyeClosedRight) * self.lids.right.eyelid_gain())
+        .clamp(0., 1.);
         self.setc(
             CombinedExpression::EyeLidRight,
             right_eye_openness * 0.75
@@ -487,6 +493,25 @@ impl UnifiedTrackingData {
         self.shift_eyes(trim, -1.0);
         if std::mem::take(&mut self.eye_trim_split) {
             self.eyes[1] = None;
+        }
+    }
+
+    pub fn add_lids(&mut self, lids: LidCalibration) -> [f32; 2] {
+        let raw = [
+            self.getu(UnifiedExpressions::EyeClosedLeft),
+            self.getu(UnifiedExpressions::EyeClosedRight),
+        ];
+        self.setu(UnifiedExpressions::EyeClosedLeft, lids.left.apply(raw[0]));
+        self.setu(UnifiedExpressions::EyeClosedRight, lids.right.apply(raw[1]));
+        self.lids = lids;
+        self.lid_raw = Some(raw);
+        raw
+    }
+
+    pub fn remove_lids(&mut self) {
+        if let Some([left, right]) = self.lid_raw.take() {
+            self.setu(UnifiedExpressions::EyeClosedLeft, left);
+            self.setu(UnifiedExpressions::EyeClosedRight, right);
         }
     }
 
@@ -1007,6 +1032,34 @@ mod tests {
         assert!((data.eyes[0].unwrap() - gaze).length() < 1e-6);
         assert_eq!(data.eyes[1], None);
         assert!((data.getu(UnifiedExpressions::EyeLeftX) - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn calibrated_wink_closes_native_eye_without_accumulating() {
+        use crate::core::ext_tracking::eye_lids::LidRange;
+        let mut data = UnifiedTrackingData::default();
+        data.setu(UnifiedExpressions::EyeClosedLeft, 0.68);
+        data.setu(UnifiedExpressions::EyeClosedRight, 0.34);
+        assert_eq!(data.native_face_payload()[9], 173);
+        let lids = LidCalibration {
+            left: LidRange {
+                open: 0.0,
+                closed: 0.68,
+            },
+            right: LidRange {
+                open: 0.0,
+                closed: 0.68,
+            },
+        };
+        for _ in 0..10 {
+            data.remove_lids();
+            assert_eq!(data.add_lids(lids), [0.68, 0.34]);
+        }
+        let payload = data.native_face_payload();
+        assert_eq!(payload[9], 255);
+        assert_eq!(payload[8], 128);
+        data.remove_lids();
+        assert_eq!(data.getu(UnifiedExpressions::EyeClosedLeft), 0.68);
     }
 
     fn sends_eyes_closed(param: Option<usize>, native: bool) -> bool {

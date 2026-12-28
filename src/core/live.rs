@@ -11,7 +11,11 @@ use once_cell::sync::Lazy;
 
 use crate::FtMode;
 
-use super::ext_tracking::{eye_trim::EyeTrim, unified::NUM_SHAPES};
+use super::ext_tracking::{
+    eye_lids::{LidCalibration, LidCommand, LidStatus},
+    eye_trim::EyeTrim,
+    unified::NUM_SHAPES,
+};
 
 const LOG_LINES: usize = 1000;
 const LOG_LINE_CHARS: usize = 600;
@@ -25,6 +29,7 @@ pub struct Snapshot {
     pub sending_native: bool,
     pub sending_legacy: bool,
     pub avatar_native_ft: bool,
+    pub lids: LidStatus,
 }
 
 impl Default for Snapshot {
@@ -37,6 +42,7 @@ impl Default for Snapshot {
             sending_native: false,
             sending_legacy: false,
             avatar_native_ft: false,
+            lids: LidStatus::default(),
         }
     }
 }
@@ -45,6 +51,8 @@ pub struct Controls {
     pub ft_mode: Option<FtMode>,
     pub overrides: [Option<f32>; NUM_SHAPES],
     pub eye_trim: EyeTrim,
+    pub lids: LidCalibration,
+    pub lid_command: Option<LidCommand>,
 }
 
 impl Default for Controls {
@@ -53,6 +61,8 @@ impl Default for Controls {
             ft_mode: None,
             overrides: [None; NUM_SHAPES],
             eye_trim: EyeTrim::default(),
+            lids: LidCalibration::default(),
+            lid_command: None,
         }
     }
 }

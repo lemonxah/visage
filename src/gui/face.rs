@@ -5,6 +5,7 @@ use strum::{EnumCount, IntoEnumIterator};
 use crate::{
     core::{
         ext_tracking::{
+            eye_lids::{LidCalibration, LidCommand, MAX_OPEN, MIN_SPAN},
             eye_trim::{EyeTrim, MAX_DEG as EYE_TRIM_MAX},
             unified::{CombinedExpression, UnifiedExpressions, NUM_SHAPES},
         },
@@ -124,6 +125,8 @@ impl FaceView {
                 ui.vertical(|ui| {
                     ui.set_width(left_width);
                     section(ui, "Output", |ui| self.output_ui(ui, snapshot));
+                    ui.add_space(8.0);
+                    section(ui, "Eyelids", |ui| lids_ui(ui, snapshot));
                 });
                 ui.vertical(|ui| {
                     ui.set_width(gaze_width);
@@ -134,6 +137,8 @@ impl FaceView {
             section(ui, "Output", |ui| self.output_ui(ui, snapshot));
             ui.add_space(8.0);
             section(ui, "Gaze", |ui| gaze_ui(ui, snapshot));
+            ui.add_space(8.0);
+            section(ui, "Eyelids", |ui| lids_ui(ui, snapshot));
         }
 
         ui.add_space(10.0);
@@ -438,6 +443,119 @@ fn gaze_ui(ui: &mut Ui, snapshot: &Snapshot) {
     if save {
         if let Err(e) = trim.save() {
             log::warn!("Could not save eye trim: {e:#}");
+        }
+    }
+}
+
+fn lids_ui(ui: &mut Ui, snapshot: &Snapshot) {
+    let mut lids = LIVE.controls.lock().unwrap_or_else(|e| e.into_inner()).lids;
+    let before = lids;
+    let status = &snapshot.lids;
+    let mut save = false;
+    let mut command = None;
+
+    egui::Grid::new("eyelid-grid")
+        .num_columns(4)
+        .spacing(vec2(12.0, 6.0))
+        .show(ui, |ui| {
+            for (index, (label, range)) in [("Left", &mut lids.left), ("Right", &mut lids.right)]
+                .into_iter()
+                .enumerate()
+            {
+                let raw = status.raw[index];
+                ui.label(label);
+                ui.vertical(|ui| {
+                    meter(ui, 150.0, raw, (0.0, 1.0), None, BLUE);
+                    ui.label(RichText::new("headset").small().weak());
+                });
+                ui.vertical(|ui| {
+                    meter(ui, 150.0, range.apply(raw), (0.0, 1.0), None, CYAN);
+                    ui.label(RichText::new("calibrated").small().weak());
+                });
+                ui.horizontal(|ui| {
+                    let open = ui
+                        .add(
+                            egui::DragValue::new(&mut range.open)
+                                .speed(0.005)
+                                .range(0.0..=MAX_OPEN)
+                                .fixed_decimals(2)
+                                .prefix("open at "),
+                        )
+                        .on_hover_text("Headset value that counts as fully open");
+                    let closed = ui
+                        .add(
+                            egui::DragValue::new(&mut range.closed)
+                                .speed(0.005)
+                                .range(range.open + MIN_SPAN..=1.0)
+                                .fixed_decimals(2)
+                                .prefix("closed at "),
+                        )
+                        .on_hover_text("Headset value that counts as fully closed");
+                    for response in [open, closed] {
+                        save |=
+                            response.drag_stopped() || (response.changed() && !response.dragged());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+    ui.horizontal_wrapped(|ui| {
+        if status.step.is_some() {
+            if ui.button("Cancel").clicked() {
+                command = Some(LidCommand::Cancel);
+            }
+        } else if ui
+            .button("Calibrate")
+            .on_hover_text(
+                "Follow three timed prompts: both eyes open, left eye closed, right eye closed",
+            )
+            .clicked()
+        {
+            command = Some(LidCommand::Start);
+        }
+        let reset = egui::Button::new("Reset");
+        if ui
+            .add_enabled(status.step.is_none() && !lids.is_default(), reset)
+            .clicked()
+        {
+            lids = LidCalibration::default();
+            save = true;
+        }
+    });
+
+    if let Some((step, left)) = status.step {
+        ui.label(
+            RichText::new(format!("{}  {left:.1}s", step.prompt()))
+                .strong()
+                .size(18.0)
+                .color(YELLOW),
+        );
+    } else {
+        match &status.result {
+            Some(Ok(text)) => {
+                ui.label(RichText::new(text).small().color(GREEN));
+            }
+            Some(Err(text)) => {
+                ui.label(RichText::new(text).small().color(RED));
+            }
+            None => {}
+        }
+    }
+
+    if lids != before || command.is_some() {
+        lids = lids.sanitized();
+        let mut controls = LIVE.controls.lock().unwrap_or_else(|e| e.into_inner());
+        if lids != before {
+            controls.lids = lids;
+        }
+        if command.is_some() {
+            controls.lid_command = command;
+        }
+    }
+    if save {
+        if let Err(e) = lids.save() {
+            log::warn!("Could not save eyelid calibration: {e:#}");
         }
     }
 }
